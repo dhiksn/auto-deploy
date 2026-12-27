@@ -56,7 +56,7 @@ from prompt_toolkit.formatted_text import HTML
 # ── Console ───────────────────────────────────────────────────────────────────
 console = Console(highlight=False)
 
-APP_VERSION = "1.8.7"
+APP_VERSION = "1.8.8"
 
 # ── Theme: teal → emerald → lime, amber untuk warning (no purple, no blue) ────
 C_ACCENT = "#2dd4bf"   # teal-400
@@ -753,6 +753,322 @@ def ui_success(commit_msg: str, branch: str, remote: str, sha: str = "", elapsed
     console.print()
 
 
+# ── Interactive File Selector ─────────────────────────────────────────────────
+_STATUS_COLORS = {
+    "M": C_WARN,     # amber
+    "A": C_OK,       # emerald
+    "D": C_ERR,      # red
+    "R": "#5eead4",  # teal-300
+    "C": "#a3e635",  # lime-400
+    "U": C_ERR,      # red (unmerged/conflict)
+}
+
+
+def _format_entry_display(entry: dict) -> str:
+    """Format path relatif untuk tampilan selector (support rename)."""
+    if entry.get("old_path"):
+        return f"{entry['old_path']} -> {entry['path']}"
+    return entry["path"]
+
+
+def _entry_key(entry: dict) -> tuple[str, str]:
+    return (entry.get("old_path", ""), entry["path"])
+
+
+def _truncate_text(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    if max_len == 1:
+        return "…"
+    return text[: max_len - 1] + "…"
+
+
+def ui_staged_notice(staged_entries: list[dict], title: str = "Already staged",
+                     note: str = "File di bawah sudah berada di staging area dan tidak akan diubah atau dihapus otomatis."):
+    """Tampilkan daftar file yang sudah berada di staging area."""
+    t = Table.grid(padding=(0, 2))
+    t.add_column(no_wrap=True)
+    t.add_column(overflow="fold")
+    for e in staged_entries:
+        st = e.get("status", "M")
+        color = _STATUS_COLORS.get(st, C_LABEL)
+        t.add_row(Text(st, style=f"bold {color}"), Text(_format_entry_display(e), style=C_VAL))
+    body = Group(Text(note, style=C_LABEL), Text(""), t)
+    console.print(card(body, title, tone="warn", padding=(1, 2)))
+    console.print()
+
+
+def ui_commit_summary(entries: list[dict]):
+    """Tampilkan ringkasan file yang akan masuk commit."""
+    t = Table.grid(padding=(0, 2))
+    t.add_column(no_wrap=True)
+    t.add_column(overflow="fold")
+    max_show = 20
+    for e in entries[:max_show]:
+        st = e.get("status", "M")
+        color = _STATUS_COLORS.get(st, C_LABEL)
+        t.add_row(Text(st, style=f"bold {color}"), Text(_format_entry_display(e), style=C_VAL))
+    if len(entries) > max_show:
+        t.add_row(Text("…", style=C_DIM), Text(f"dan {len(entries) - max_show} file lainnya", style=C_DIM))
+    sub = f"{len(entries)} file"
+    console.print()
+    console.print(card(t, "Files to commit", subtitle=sub, padding=(0, 2)))
+
+
+def _parse_selection_input(raw: str, total: int, default_indices: set[int]) -> set[int] | None:
+    """
+    Parse input fallback bernomor.
+    Return:
+      - None jika user membatalkan (q/cancel/esc)
+      - set[int] (0-indexed) untuk pilihan file
+    """
+    text = raw.strip().lower()
+    if not text:
+        return set(default_indices)
+    if text in ("q", "quit", "cancel", "esc", "batal"):
+        return None
+    if text in ("a", "all", "*"):
+        return set(range(total))
+    if text in ("n", "none", "0"):
+        return set()
+
+    selected: set[int] = set()
+    tokens = [tok for tok in re.split(r"[\s,;]+", text) if tok]
+    if not tokens:
+        return set(default_indices)
+
+    for tok in tokens:
+        if "-" in tok:
+            parts = tok.split("-", 1)
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                raise ValueError(f"Rentang tidak valid: '{tok}'")
+            start, end = int(parts[0]), int(parts[1])
+            if start > end:
+                start, end = end, start
+            if start < 1 or end > total:
+                raise ValueError(f"Nomor di luar rentang 1-{total}: '{tok}'")
+            for i in range(start, end + 1):
+                selected.add(i - 1)
+        elif tok.isdigit():
+            idx = int(tok)
+            if idx < 1 or idx > total:
+                raise ValueError(f"Nomor di luar rentang 1-{total}: '{tok}'")
+            selected.add(idx - 1)
+        else:
+            raise ValueError(f"Input tidak dikenali: '{tok}'")
+    return selected
+
+
+def _select_files_fallback(entries: list[dict], initial_selected: set[int]) -> list[dict] | None:
+    """Fallback menu bernomor saat terminal tidak mendukung input interaktif."""
+    t = Table.grid(padding=(0, 2))
+    t.add_column(justify="right", style=C_DIM, no_wrap=True)
+    t.add_column(no_wrap=True)
+    t.add_column(no_wrap=True)
+    t.add_column(overflow="fold")
+
+    for idx, entry in enumerate(entries, 1):
+        mark = Text("[x]", style=f"bold {C_OK}") if (idx - 1) in initial_selected else Text("[ ]", style=C_DIM)
+        st = entry.get("status", "M")
+        st_text = Text(st, style=f"bold {_STATUS_COLORS.get(st, C_LABEL)}")
+        label = Text(_format_entry_display(entry), style=C_TEXT)
+        if entry.get("staged"):
+            label.append("  [staged]", style=C_ACCENT)
+        t.add_row(str(idx), mark, st_text, label)
+
+    console.print(card(t, "Select files to commit", subtitle=f"{len(initial_selected)}/{len(entries)} selected", padding=(1, 2)))
+    console.print(Text("  Masukkan nomor file (contoh: 1,3 atau 1-3), A=semua, N=kosong, Enter=default, Q=batal", style=C_DIM))
+    console.print()
+
+    while True:
+        try:
+            raw = ask("Select files")
+        except KeyboardInterrupt:
+            return None
+        try:
+            chosen = _parse_selection_input(raw, len(entries), initial_selected)
+        except ValueError as exc:
+            ui_warn(str(exc))
+            continue
+        if chosen is None:
+            return None
+        return [entries[i] for i in sorted(chosen)]
+
+
+def select_files_to_commit(entries: list[dict], initial_selected: set[int] | None = None) -> list[dict] | None:
+    """
+    Selector file interaktif berbasis prompt_toolkit + styling teal-emerald-lime.
+    Return:
+      - list[dict] file yang dipilih (bisa kosong jika user hapus semua lalu Enter)
+      - None jika dibatalkan (Esc / Ctrl+C / Q)
+    """
+    if not entries:
+        return []
+
+    if initial_selected is None:
+        default_sel = {i for i, e in enumerate(entries) if e.get("staged")}
+    else:
+        default_sel = set(initial_selected)
+
+    # Fallback jika bukan TTY interaktif
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return _select_files_fallback(entries, default_sel)
+
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.formatted_text import FormattedText
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.layout import Layout
+    from prompt_toolkit.layout.containers import Window
+    from prompt_toolkit.layout.controls import FormattedTextControl
+
+    cursor = 0
+    selected = set(default_sel)
+    scroll_top = 0
+    cancelled = False
+
+    def _get_fragments() -> FormattedText:
+        nonlocal scroll_top
+        width = max(_w(), 46)
+        inner_w = width - 4  # "│ " + content + " │"
+        term_h = console.size.height if console.size else 24
+        max_visible = max(5, min(len(entries), term_h - 10))
+
+        if cursor < scroll_top:
+            scroll_top = cursor
+        elif cursor >= scroll_top + max_visible:
+            scroll_top = cursor - max_visible + 1
+
+        title_text = " Select files to commit "
+        top_fill = max(0, width - 3 - len(title_text))
+        frags: list[tuple[str, str]] = [
+            (C_LINE, "╭─"),
+            (f"bold {C_TEXT}", title_text),
+            (C_LINE, "─" * top_fill + "╮\n"),
+        ]
+
+        visible_slice = entries[scroll_top: scroll_top + max_visible]
+        for offset, entry in enumerate(visible_slice):
+            idx = scroll_top + offset
+            is_cur = idx == cursor
+            is_sel = idx in selected
+            st = entry.get("status", "M")
+            st_color = _STATUS_COLORS.get(st, C_LABEL)
+            tag = " [staged]" if entry.get("staged") else ""
+
+            # Prefix: "> " (2) + "[x] " (4) + "M  " (3) = 9 chars
+            prefix_len = 9
+            avail_path = max(8, inner_w - prefix_len - len(tag))
+            path_str = _truncate_text(_format_entry_display(entry), avail_path)
+            used_len = prefix_len + len(path_str) + len(tag)
+            pad_len = max(0, inner_w - used_len)
+
+            frags.append((C_LINE, "│ "))
+            frags.append((f"bold {C_ACCENT}" if is_cur else "", "> " if is_cur else "  "))
+            frags.append((f"bold {C_OK}" if is_sel else C_DIM, "[x] " if is_sel else "[ ] "))
+            frags.append((f"bold {st_color}", f"{st}  "))
+            frags.append((f"bold {C_TEXT}" if is_cur else C_VAL, path_str))
+            if tag:
+                frags.append((C_ACCENT, tag))
+            frags.append(("", " " * pad_len))
+            frags.append((C_LINE, " │\n"))
+
+        frags.append((C_LINE, "╰" + "─" * (width - 2) + "╯\n"))
+
+        # Scroll indicator jika ada item tersembunyi
+        scroll_info = ""
+        if len(entries) > max_visible:
+            scroll_info = f"   ({scroll_top + 1}-{min(scroll_top + max_visible, len(entries))} of {len(entries)})"
+
+        frags.append((C_LABEL, "  Selected: "))
+        frags.append((f"bold {C_OK if selected else C_WARN}", f"{len(selected)}/{len(entries)}"))
+        if scroll_info:
+            frags.append((C_DIM, scroll_info))
+        frags.append(("", "\n"))
+
+        frags.append((C_ACCENT, "  ↑↓"))
+        frags.append((C_DIM, " Navigate  "))
+        frags.append((C_ACCENT, "Space"))
+        frags.append((C_DIM, " Toggle  "))
+        frags.append((C_ACCENT, "A"))
+        frags.append((C_DIM, " All  "))
+        frags.append((C_ACCENT, "N"))
+        frags.append((C_DIM, " None  "))
+        frags.append((C_ACCENT, "Enter"))
+        frags.append((C_DIM, " Confirm  "))
+        frags.append((C_ACCENT, "Esc"))
+        frags.append((C_DIM, " Cancel"))
+
+        return FormattedText(frags)
+
+    kb = KeyBindings()
+
+    @kb.add("up")
+    @kb.add("k")
+    def _up(event):
+        nonlocal cursor
+        if cursor > 0:
+            cursor -= 1
+
+    @kb.add("down")
+    @kb.add("j")
+    def _down(event):
+        nonlocal cursor
+        if cursor < len(entries) - 1:
+            cursor += 1
+
+    @kb.add(" ")
+    def _toggle(event):
+        if cursor in selected:
+            selected.remove(cursor)
+        else:
+            selected.add(cursor)
+
+    @kb.add("a")
+    @kb.add("A")
+    def _select_all(event):
+        selected.update(range(len(entries)))
+
+    @kb.add("n")
+    @kb.add("N")
+    def _select_none(event):
+        selected.clear()
+
+    @kb.add("enter")
+    def _confirm(event):
+        event.app.exit(result=True)
+
+    @kb.add("escape")
+    @kb.add("c-c")
+    @kb.add("c-d")
+    def _cancel(event):
+        nonlocal cancelled
+        cancelled = True
+        event.app.exit(result=False)
+
+    app = Application(
+        layout=Layout(Window(content=FormattedTextControl(_get_fragments, show_cursor=False))),
+        key_bindings=kb,
+        full_screen=False,
+        erase_when_done=True,
+    )
+
+    try:
+        sys.stdout.write("\x1b[?25l")
+        sys.stdout.flush()
+        confirmed = app.run()
+    except Exception:
+        return _select_files_fallback(entries, selected)
+    finally:
+        sys.stdout.write("\x1b[?25h")
+        sys.stdout.flush()
+
+    if cancelled or not confirmed:
+        return None
+    return [entries[i] for i in sorted(selected)]
+
+
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 #  GIT HELPERS
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -790,6 +1106,132 @@ def spin_run(cmd: list[str], label: str, detail: str = "",
 
 def git_has_changes() -> bool:
     return bool((run(["git", "status", "--porcelain"], capture=True).stdout or "").strip())
+
+
+def git_repo_root() -> Path:
+    """Return root repository path sebagai Path object."""
+    result = run(["git", "rev-parse", "--show-toplevel"], capture=True)
+    top = (result.stdout or "").strip()
+    if result.returncode == 0 and top:
+        return Path(top)
+    return Path.cwd()
+
+
+def _normalize_git_status(xy: str) -> str:
+    """Konversi kode 2-karakter XY dari `git status --porcelain=v1` ke label status."""
+    x = xy[0] if len(xy) > 0 else " "
+    y = xy[1] if len(xy) > 1 else " "
+    if "R" in xy:
+        return "R"
+    if "C" in xy:
+        return "C"
+    if "U" in xy or xy in ("AA", "DD"):
+        return "U"
+    if xy == "??" or x == "A" or y == "A":
+        return "A"
+    if x == "D" or y == "D":
+        return "D"
+    return "M"
+
+
+def git_status_entries(repo_root: Path | None = None) -> list[dict]:
+    """
+    Baca daftar file berubah dengan path relatif terhadap root repository.
+    Memakai `-z -uall` agar aman terhadap nama file dengan spasi, unicode, dan rename.
+    """
+    root = repo_root or git_repo_root()
+    result = run(
+        ["git", "-C", str(root), "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall"],
+        capture=True,
+    )
+    raw = result.stdout or ""
+    if result.returncode != 0 or not raw:
+        return []
+
+    tokens = raw.split("\0")
+    entries: list[dict] = []
+    i = 0
+    while i < len(tokens):
+        rec = tokens[i]
+        i += 1
+        if not rec or len(rec) < 4:
+            continue
+
+        xy = rec[:2]
+        path = rec[3:]
+        old_path = ""
+        x, y = xy[0], xy[1]
+
+        if x in ("R", "C") or y in ("R", "C"):
+            if i < len(tokens) and tokens[i]:
+                old_path = tokens[i]
+            i += 1
+
+        staged = x not in (" ", "?")
+        unstaged = y != " " or xy == "??"
+        entries.append({
+            "path": path,
+            "old_path": old_path,
+            "status": _normalize_git_status(xy),
+            "xy": xy,
+            "staged": staged,
+            "unstaged": unstaged,
+        })
+
+    return entries
+
+
+def git_entry_paths(entry: dict) -> list[str]:
+    """Kembalikan path yang perlu di-stage untuk satu entry."""
+    xy = entry.get("xy", "")
+    # Jika rename/copy sudah tercatat di index (X == R/C), old_path sudah tidak ada di index/worktree
+    if entry.get("old_path") and len(xy) >= 1 and xy[0] in ("R", "C"):
+        return [entry["path"]]
+    if entry.get("old_path"):
+        return [entry["old_path"], entry["path"]]
+    return [entry["path"]]
+
+
+def git_staged_conflicts(all_entries: list[dict], selected_entries: list[dict]) -> list[dict]:
+    """Kembalikan file yang sudah staged tetapi tidak ada di dalam pilihan user."""
+    selected_keys = {_entry_key(e) for e in selected_entries}
+    return [e for e in all_entries if e.get("staged") and _entry_key(e) not in selected_keys]
+
+
+def git_stage_entries(entries: list[dict], repo_root: Path | None = None) -> subprocess.CompletedProcess:
+    """
+    Stage file terpilih menggunakan pathspec literal dan argumen subprocess terpisah.
+    Mendukung spasi, file baru, penghapusan, rename, dan karakter khusus glob.
+    """
+    if not entries:
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    root = repo_root or git_repo_root()
+    paths: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        # Entry yang sudah sepenuhnya staged tidak perlu di-add ulang
+        if entry.get("staged") and not entry.get("unstaged"):
+            continue
+        for p in git_entry_paths(entry):
+            if p and p not in seen:
+                seen.add(p)
+                paths.append(p)
+
+    if not paths:
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    # Chunking untuk menghindari batas panjang command line di Windows
+    chunk_size = 100
+    last_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+    for start in range(0, len(paths), chunk_size):
+        chunk = paths[start: start + chunk_size]
+        cmd = ["git", "-C", str(root), "--literal-pathspecs", "add", "-A", "--", *chunk]
+        last_result = run(cmd, capture=True)
+        if last_result.returncode != 0:
+            return last_result
+
+    return last_result
 
 
 def git_has_unpushed_commits() -> bool:
@@ -1190,6 +1632,82 @@ def _new_repo_body() -> Group:
     )
 
 
+def _push_with_recovery(branch: str, allow_retry: bool = True) -> bool:
+    """
+    Jalankan `git push -u origin <branch>` dengan deteksi auth error dan retry push
+    tanpa membuat commit baru.
+    """
+    auth_cleared_once = False
+    while True:
+        result = spin_run(["git", "push", "-u", "origin", branch], "Pushing to GitHub",
+                          detail=f"origin/{branch}")
+        if result.returncode == 0:
+            return True
+
+        stderr_txt = (result.stderr or "").strip()
+
+        if is_auth_error(stderr_txt) and not auth_cleared_once:
+            auth_cleared_once = True
+            console.print()
+            console.print(card(
+                Text.from_markup(
+                    f"[bold {C_WARN}]Autentikasi GitHub gagal.[/]\n\n"
+                    f"[{C_LABEL}]Kemungkinan kamu sedang login dengan akun GitHub yang berbeda.\n"
+                    f"Credential lama akan dihapus agar kamu bisa login ulang.[/]"
+                ),
+                "Auth error", tone="warn",
+            ))
+            console.print()
+
+            ui_step("Clearing GitHub credentials")
+            cleared = clear_github_credentials()
+            if cleared:
+                console.print(f"  [{C_OK}]✓[/]  Credential dihapus")
+            else:
+                console.print(f"  [{C_WARN}]▲[/]  Tidak ada credential yang dihapus (mungkin sudah kosong)")
+
+            console.print()
+            console.print(card(
+                Text.from_markup(
+                    f"[bold {C_TEXT}]Silakan login dengan akun GitHub yang benar.[/]\n\n"
+                    f"[{C_LABEL}]Git akan meminta username & password/token saat push berikutnya.\n"
+                    f"Gunakan [/][{C_ACCENT}]Personal Access Token[/][{C_LABEL}] sebagai password.\n"
+                    f"Buat token di: [/][underline {C_ACCENT}]https://github.com/settings/tokens[/]"
+                ),
+                "Login ulang",
+            ))
+            console.print()
+
+            retry_res = spin_run(["git", "push", "-u", "origin", branch], "Retrying push",
+                                 detail=f"origin/{branch}", interactive=True)
+            if retry_res.returncode == 0:
+                return True
+            stderr_txt = (retry_res.stderr or "").strip()
+            ui_error(
+                "git push tetap gagal setelah login ulang.",
+                hints=["Token memiliki scope repo", "Kamu punya akses write ke repo ini"],
+                hint_label="Pastikan",
+                detail=stderr_txt,
+            )
+        else:
+            ui_error(
+                "git push gagal.",
+                hints=["Remote URL salah", "Belum ada akses ke repo", "Branch belum ada di remote"],
+                detail=stderr_txt,
+            )
+
+        if not allow_retry:
+            return False
+
+        try:
+            again = ask("Retry push tanpa membuat commit baru? (Y/n)").lower()
+        except KeyboardInterrupt:
+            return False
+        if again in ("n", "no"):
+            return False
+        console.print()
+
+
 def deploy(github_url: str = ""):
     ui_splash()
 
@@ -1285,7 +1803,9 @@ def deploy(github_url: str = ""):
     _TIMINGS.clear()
 
     # ── Cek perubahan ─────────────────────────────────────────────────────────
-    has_changes  = git_has_changes()
+    repo_root    = git_repo_root()
+    entries      = git_status_entries(repo_root)
+    has_changes  = bool(entries)
     has_unpushed = git_has_unpushed_commits()
 
     if not has_changes and not has_unpushed:
@@ -1301,39 +1821,54 @@ def deploy(github_url: str = ""):
     if not has_changes and has_unpushed:
         sha = (run(["git", "rev-parse", "--short", "HEAD"], capture=True).stdout or "").strip()
         commit_msg = (run(["git", "log", "-1", "--pretty=%s"], capture=True).stdout or "").strip()
-        result = spin_run(["git", "push", "-u", "origin", branch], "Pushing to GitHub",
-                          detail=f"origin/{branch}")
-        if result.returncode != 0:
-            stderr_txt = (result.stderr or "").strip()
-            if is_auth_error(stderr_txt):
-                console.print()
-                console.print(card(
-                    Text.from_markup(
-                        f"[bold {C_WARN}]Autentikasi GitHub gagal.[/]\n\n"
-                        f"[{C_LABEL}]Credential lama akan dihapus agar kamu bisa login ulang.[/]"
-                    ),
-                    "Auth error", tone="warn",
-                ))
-                console.print()
-                ui_step("Clearing GitHub credentials")
-                cleared = clear_github_credentials()
-                console.print(f"  [{C_OK}]✓[/]  Credential dihapus" if cleared else f"  [{C_WARN}]▲[/]  Tidak ada credential yang dihapus")
-                console.print()
-                result = spin_run(["git", "push", "-u", "origin", branch], "Retrying push",
-                                  detail=f"origin/{branch}", interactive=True)
-                ui_clear()
-                ui_banner()
-                if result.returncode != 0:
-                    ui_error("git push tetap gagal.", detail=(result.stderr or "").strip())
-                    sys.exit(1)
-            else:
-                ui_error("git push gagal.", detail=stderr_txt)
-                sys.exit(1)
+        if not _push_with_recovery(branch, allow_retry=True):
+            sys.exit(1)
         ui_success(commit_msg, branch, remote, sha=sha, elapsed=sum(_TIMINGS))
         sys.exit(0)
 
-    # ── git add . ─────────────────────────────────────────────────────────────
-    result = spin_run(["git", "add", "."], "Staging changes")
+    # ── Periksa file yang sudah staged sebelum membuka selector ───────────────
+    staged_entries = [e for e in entries if e.get("staged")]
+    if staged_entries:
+        ui_staged_notice(staged_entries)
+
+    # ── Pilih file secara interaktif ──────────────────────────────────────────
+    selected_entries = select_files_to_commit(entries)
+    if selected_entries is None:
+        ui_cancel("Pemilihan file dibatalkan. Staging area tidak diubah.")
+        sys.exit(0)
+
+    if not selected_entries:
+        ui_cancel("Tidak ada file yang dipilih. Commit dibatalkan.")
+        sys.exit(0)
+
+    # ── Pastikan tidak ada file staged di luar pilihan ────────────────────────
+    conflicts = git_staged_conflicts(entries, selected_entries)
+    if conflicts:
+        ui_staged_notice(
+            conflicts,
+            title="Staging conflict",
+            note="Ada file yang sudah staged di luar pilihan kamu. Selesaikan konflik ini terlebih dahulu (unstage atau sertakan dalam pilihan) sebelum melanjutkan.",
+        )
+        ui_cancel("Deploy dibatalkan tanpa mengubah staging area.")
+        sys.exit(1)
+
+    # ── Stage hanya file yang dipilih ─────────────────────────────────────────
+    t0 = time.perf_counter()
+    with working("Staging selected files"):
+        stage_result = git_stage_entries(selected_entries, repo_root)
+    ui_done(
+        "Staging selected files",
+        ok=stage_result.returncode == 0,
+        elapsed=time.perf_counter() - t0,
+        detail=f"{len(selected_entries)}/{len(entries)} file",
+    )
+    if stage_result.returncode != 0:
+        ui_error("Staging file gagal.", detail=(stage_result.stderr or "").strip())
+        sys.exit(1)
+
+    # ── Ringkasan file yang akan masuk commit ─────────────────────────────────
+    ui_commit_summary(selected_entries)
+    console.print()
 
     # ── Ambil diff ────────────────────────────────────────────────────────────
     diff = git_diff_staged()
@@ -1345,74 +1880,16 @@ def deploy(github_url: str = ""):
         sys.exit(1)
     console.print()
 
-    # ── git commit ────────────────────────────────────────────────────────────
+    # ── git commit (satu commit untuk seluruh file terpilih) ──────────────────
     result = spin_run(["git", "commit", "-m", commit_msg], "Creating commit")
     if result.returncode != 0:
         ui_error("git commit gagal.", detail=(result.stderr or "").strip())
         sys.exit(1)
     sha = (run(["git", "rev-parse", "--short", "HEAD"], capture=True).stdout or "").strip()
 
-    # ── git push ──────────────────────────────────────────────────────────────
-    result = spin_run(["git", "push", "-u", "origin", branch], "Pushing to GitHub",
-                      detail=f"origin/{branch}")
-    if result.returncode != 0:
-        stderr_txt = (result.stderr or "").strip()
-
-        # ── Cek apakah error karena autentikasi ───────────────────────────────
-        if is_auth_error(stderr_txt):
-            console.print()
-            console.print(card(
-                Text.from_markup(
-                    f"[bold {C_WARN}]Autentikasi GitHub gagal.[/]\n\n"
-                    f"[{C_LABEL}]Kemungkinan kamu sedang login dengan akun GitHub yang berbeda.\n"
-                    f"Credential lama akan dihapus agar kamu bisa login ulang.[/]"
-                ),
-                "Auth error", tone="warn",
-            ))
-            console.print()
-
-            # Hapus credential GitHub
-            ui_step("Clearing GitHub credentials")
-            cleared = clear_github_credentials()
-            if cleared:
-                console.print(f"  [{C_OK}]✓[/]  Credential dihapus")
-            else:
-                console.print(f"  [{C_WARN}]▲[/]  Tidak ada credential yang dihapus (mungkin sudah kosong)")
-
-            console.print()
-            console.print(card(
-                Text.from_markup(
-                    f"[bold {C_TEXT}]Silakan login dengan akun GitHub yang benar.[/]\n\n"
-                    f"[{C_LABEL}]Git akan meminta username & password/token saat push berikutnya.\n"
-                    f"Gunakan [/][{C_ACCENT}]Personal Access Token[/][{C_LABEL}] sebagai password.\n"
-                    f"Buat token di: [/][underline {C_ACCENT}]https://github.com/settings/tokens[/]"
-                ),
-                "Login ulang",
-            ))
-            console.print()
-
-            # Retry push sekali — Git akan trigger login prompt
-            # (interactive: tanpa spinner supaya prompt login tidak tertimpa)
-            result = spin_run(["git", "push", "-u", "origin", branch], "Retrying push",
-                              detail=f"origin/{branch}", interactive=True)
-            ui_clear()
-            ui_banner()
-            if result.returncode != 0:
-                ui_error(
-                    "git push tetap gagal setelah login ulang.",
-                    hints=["Token memiliki scope repo", "Kamu punya akses write ke repo ini"],
-                    hint_label="Pastikan",
-                    detail=(result.stderr or "").strip(),
-                )
-                sys.exit(1)
-        else:
-            # Error bukan karena auth
-            ui_error(
-                "git push gagal.",
-                hints=["Remote URL salah", "Belum ada akses ke repo", "Branch belum ada di remote"],
-                detail=stderr_txt,
-            )
-            sys.exit(1)
+    # ── git push (dengan recovery auth & retry tanpa commit baru) ─────────────
+    if not _push_with_recovery(branch, allow_retry=True):
+        sys.exit(1)
 
     ui_success(commit_msg, branch, remote, sha=sha, elapsed=sum(_TIMINGS))
 

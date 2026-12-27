@@ -20,6 +20,7 @@ AutoDeploy AI adalah CLI yang mengotomatisasi proses deploy project ke GitHub:
 - **Auto `git init`** kalau project belum punya `.git`
 - **Set remote otomatis** dari GitHub URL yang lo kasih
 - **Validasi repo** — cek apakah repo GitHub benar-benar ada sebelum deploy
+- **Interactive file selection** — pilih file yang akan di-commit sebelum staging (dengan fallback menu bernomor untuk terminal non-interaktif)
 - **AI generate commit message** pakai OpenRouter, Groq, OpenAI, atau Ollama
 - **Tampilan terminal modern** — kartu rounded, header gradient, badge tipe commit berwarna, spinner + durasi tiap step, link repo yang bisa diklik
 - **Setup wizard** — pertama kali jalan langsung guided setup, tidak perlu config manual
@@ -97,17 +98,48 @@ Pilih AI provider:
 ## Flow Deploy
 
 ```
-  ✓  Staging changes            → git add .
+  ✓  Selecting files            → pilih file interaktif (atau semua dalam 1 commit)
+  ✓  Staging selected files     → git --literal-pathspecs add -A -- <file terpilih>
   ✓  Generating commit message  → AI generate via OpenRouter / Cloudflare / Groq / OpenAI / Ollama
                                    └─ konfirmasi atau ketik manual
   ✓  Creating commit            → git commit -m "<pesan>"
   ✓  Pushing to GitHub          → git push -u origin <branch>
+                                   └─ retry push tanpa membuat commit baru jika gagal
 ```
 
 Kalau project belum ada `.git`, sebelum flow di atas akan otomatis:
 1. Validasi repo GitHub — pastiin sudah dibuat di [github.com/new](https://github.com/new)
 2. `git init`
 3. `git remote add origin <url>`
+
+---
+
+## Interactive File Selection
+
+Saat ada perubahan file di repository, AutoDeploy menampilkan daftar file sebelum staging:
+
+```text
+╭─ Select files to commit ──────────────────────╮
+│ > [x] M  deploy.py                            │
+│   [ ] M  README.md                            │
+│   [x] A  tests/test_deploy.py                 │
+│   [ ] D  old_config.json                      │
+╰───────────────────────────────────────────────╯
+  Selected: 2/4
+  ↑↓ Navigate  Space Toggle  A All  N None  Enter Confirm  Esc Cancel
+```
+
+**Kontrol keyboard:**
+- `↑` / `↓` (atau `k` / `j`) — berpindah antar file
+- `Space` — centang / hapus centang file
+- `A` — pilih semua perubahan (tetap 1 commit untuk semua file)
+- `N` — hapus semua pilihan
+- `Enter` — konfirmasi pilihan
+- `Esc` / `Ctrl+C` — batalkan tanpa mengubah staging area
+
+Status yang ditampilkan: `M` (modified), `A` (untracked/added), `D` (deleted), `R` (renamed), `C` (copied), dan `U` (unmerged). Jika sudah ada file di staging area, file tersebut ditandai `[staged]` dan tidak akan diubah atau dihapus diam-diam; bila ada file staged di luar pilihan, deploy berhenti dan meminta konflik diselesaikan dulu.
+
+Pada terminal non-interaktif, AutoDeploy otomatis beralih ke fallback menu bernomor (mendukung input seperti `1,3`, `1-3`, `A`, `N`, `Enter`, atau `Q`).
 
 ---
 
